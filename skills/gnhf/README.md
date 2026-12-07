@@ -44,8 +44,9 @@ flag always wins over either.
 
 | Env var | Default | Mode |
 | --- | --- | --- |
-| `GNHF_PROVIDER` | unset | smoke-test |
-| `GNHF_MODEL` | unset | smoke-test |
+| `GNHF_PROVIDER` | `aperture` | smoke-test |
+| `GNHF_MODEL` | `qwen4-35b-a3b` (empty uses the agent CLI's own default) | smoke-test |
+| `GNHF_APERTURE_URL` | `http://ai/v1` | list-models |
 | `GNHF_TIMEOUT` | `300` | smoke-test |
 | `GNHF_MAX_RETRIES` | `2` | smoke-test |
 | `GNHF_TTL` | `10800` | launch |
@@ -54,6 +55,10 @@ flag always wins over either.
 | `GNHF_MAX_BACKOFF` | `900` | launch |
 | `GNHF_MAX_429` | `6` | launch |
 | `GNHF_TOTAL_BACKOFF_CAP` | `2700` | launch |
+
+## Choosing a model
+
+The default is a local model, `aperture` / `qwen4-35b-a3b`. If its smoke test fails, `scripts/gnhf.py -L` lists the local models Aperture serves right now (with their hosts) and the skill asks you which to use. Hosted vendor passthroughs (Anthropic, OpenAI and others) are hidden unless you pass `--include-passthrough`, because they cost money and send repo content to a third party.
 
 ## Example
 

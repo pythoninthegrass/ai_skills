@@ -25,12 +25,15 @@ Note:
 """
 
 import contextlib
+import http.server
 import importlib.util
+import json
 import os
 import pytest
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -163,6 +166,138 @@ def test_cli_flag_beats_env_and_default(monkeypatch):
     monkeypatch.setenv("GNHF_PROBE", "99")
     args = gnhf.parse_args(["-l", "-C", "/tmp", "-o", "/tmp/x.log", "-p", "3", "--", "true"])
     assert args.probe == 3.0
+
+
+# --- default model and served-model listing ---
+
+
+def test_default_model_is_qwen4_on_aperture():
+    assert (gnhf.DEFAULT_PROVIDER, gnhf.DEFAULT_MODEL) == ("aperture", "qwen4-35b-a3b")
+
+
+def test_smoke_cmd_pi_passes_provider_and_model():
+    cmd, err = gnhf.build_smoke_cmd("pi", "aperture", "qwen4-35b-a3b") if gnhf.shutil.which("pi") else (None, None)
+    if cmd is not None:
+        assert cmd[:5] == ["pi", "--provider", "aperture", "--model", "qwen4-35b-a3b"]
+
+
+def test_qualify_model_joins_provider_for_opencode():
+    assert gnhf.qualify_model("aperture", "qwen4-35b-a3b") == "aperture/qwen4-35b-a3b"
+
+
+def test_qualify_model_keeps_an_already_qualified_model():
+    assert gnhf.qualify_model("aperture", "other/qwen4") == "other/qwen4"
+
+
+def test_qualify_model_without_provider_or_model():
+    assert gnhf.qualify_model(None, "m") == "m"
+    assert gnhf.qualify_model("aperture", None) is None
+
+
+def test_opencode_smoke_cmd_uses_a_qualified_model(tmp_path, monkeypatch):
+    prepend_path(monkeypatch, make_fake_bin(tmp_path, "opencode", "pass"))
+    cmd, err = gnhf.build_smoke_cmd("opencode", "aperture", "qwen4-35b-a3b")
+    assert err is None
+    assert cmd[cmd.index("--model") + 1] == "aperture/qwen4-35b-a3b"
+
+
+@pytest.fixture
+def models_server():
+    """Serve /v1/models on a local port; yields (base_url, set_body)."""
+    state = {"body": {"data": []}, "status": 200}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(state["status"])
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(state["body"]).encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}/v1", state
+    server.shutdown()
+
+
+LOCAL_QWEN4 = {"id": "qwen4-35b-a3b", "metadata": {"provider": {"name": "Qwen4-35B-A3B-FP8 @ mf (vLLM)"}}}
+LOCAL_OMLX = {"id": "Inkling-2-Mini", "metadata": {"provider": {"name": "oMLX @ mini-nw"}}}
+CLOUD_CLAUDE = {"id": "claude-opus-5", "metadata": {"provider": {"name": "Anthropic (Subscription)"}}}
+CLOUD_GPT = {"id": "gpt-5.5", "metadata": {"provider": {"name": "OpenAI (Subscription)"}}}
+CLOUD_QWEN = {"id": "alibaba/qwen3-coder-next", "metadata": {"provider": {"name": "Aperture"}}}
+
+
+def test_list_models_returns_served_ids(models_server):
+    url, state = models_server
+    state["body"] = {"data": [LOCAL_QWEN4, CLOUD_GPT]}
+    assert gnhf.list_models(url) == ["qwen4-35b-a3b", "gpt-5.5"]
+
+
+def test_is_local_recognizes_self_hosted_providers():
+    assert gnhf.is_local(LOCAL_QWEN4) and gnhf.is_local(LOCAL_OMLX)
+
+
+def test_is_local_rejects_vendor_passthrough_and_missing_metadata():
+    assert not any(gnhf.is_local(m) for m in (CLOUD_CLAUDE, CLOUD_GPT, CLOUD_QWEN, {"id": "x"}))
+
+
+def test_run_list_models_shows_local_models_with_their_host_and_hides_passthrough(models_server, capsys):
+    url, state = models_server
+    state["body"] = {"data": [CLOUD_CLAUDE, LOCAL_QWEN4, CLOUD_GPT, LOCAL_OMLX, CLOUD_QWEN]}
+    assert gnhf.run_list_models(url) == gnhf.EXIT_OK
+    out = capsys.readouterr().out
+    assert out.startswith("SERVED: 2 local of 5 models")
+    assert "qwen4-35b-a3b" in out and "@ mf (vLLM)" in out and "Inkling-2-Mini" in out
+    assert "claude-opus-5" not in out and "gpt-5.5" not in out
+    assert "3 hosted passthrough models hidden" in out
+
+
+def test_run_list_models_lists_local_before_passthrough_when_included(models_server, capsys):
+    url, state = models_server
+    state["body"] = {"data": [CLOUD_CLAUDE, LOCAL_QWEN4]}
+    assert gnhf.run_list_models(url, include_passthrough=True) == gnhf.EXIT_OK
+    out = capsys.readouterr().out
+    assert out.index("qwen4-35b-a3b") < out.index("claude-opus-5")
+    assert "hidden" not in out
+
+
+def test_run_list_models_filter_applies_to_the_shown_models(models_server, capsys):
+    url, state = models_server
+    state["body"] = {"data": [LOCAL_QWEN4, LOCAL_OMLX, CLOUD_QWEN]}
+    assert gnhf.run_list_models(url, pattern="qwen", include_passthrough=True) == gnhf.EXIT_OK
+    out = capsys.readouterr().out
+    assert "qwen4-35b-a3b" in out and "alibaba/qwen3-coder-next" in out and "Inkling-2-Mini" not in out
+
+
+def test_run_list_models_with_no_local_models_says_so_and_still_succeeds(models_server, capsys):
+    url, state = models_server
+    state["body"] = {"data": [CLOUD_GPT]}
+    assert gnhf.run_list_models(url) == gnhf.EXIT_OK
+    out = capsys.readouterr().out
+    assert out.startswith("SERVED: 0 local of 1 models")
+    assert "no local models" in out
+
+
+def test_run_list_models_unreachable_endpoint_fails(capsys):
+    assert gnhf.run_list_models("http://127.0.0.1:9/v1", timeout_s=2) == gnhf.EXIT_FAIL
+    assert capsys.readouterr().out.startswith("FAIL:")
+
+
+def test_list_models_mode_is_selectable():
+    args = gnhf.parse_args(["--list-models"])
+    assert args.list_models is True and args.include_passthrough is False
+
+
+def test_include_passthrough_flag():
+    assert gnhf.parse_args(["--list-models", "--include-passthrough"]).include_passthrough is True
+
+
+def test_list_models_cannot_combine_with_smoke_test():
+    with pytest.raises(SystemExit):
+        gnhf.parse_args(["--list-models", "-s", "pi"])
 
 
 # --- mode selection ---

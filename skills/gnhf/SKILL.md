@@ -46,22 +46,12 @@ requirement. Test for existence before reading; treat a missing one as
 working on a machine that doesn't have this user's particular config repos
 checked out.
 
-## 1. Resolve the current agent + model (don't hardcode)
+## 1. Resolve the agent + model
 
-Resolution order — try the CLI's own current default FIRST, unconditionally;
-only fall back to inspecting config repos if that default doesn't actually
-work. Don't reverse this: checking `pi_config`/`opencode_config` before ever
-trying the CLI's own default means testing a config the CLI might not even be
-using, and skips over whatever it's already pointed at (some qwen3.8 variant,
-another open-weight model, whatever) without ever asking it.
+Prefer local models: the default is `aperture` / `qwen4-35b-a3b`, a self-hosted model. `gnhf.py` passes it to the agent CLI unless a flag, `GNHF_PROVIDER`/`GNHF_MODEL` in the environment or `skills/gnhf/.env` says otherwise (set `GNHF_MODEL=` empty to let the CLI use its own default). The default is a convenience, not a fact about the gateway: models get rotated, so confirm it is still served before trusting it, and never hardcode a model ID anywhere else in this skill or in a prompt.
 
-1. `which pi opencode claude codex copilot 2>/dev/null` — which agent CLIs
-   are actually on `PATH` right now. If none are found, stop here and
-   report that no supported agent CLI is installed; don't guess or try to
-   install one. Default to `pi` if more than one is found and nothing else
-   disambiguates (matches this user's usual setup).
-2. **First pass — the CLI's own unmodified default.** Smoke-test it with no
-   `--provider`/`--model` overrides:
+1. `which pi opencode claude codex copilot 2>/dev/null` — which agent CLIs are actually on `PATH` right now. If none are found, stop here and report that no supported agent CLI is installed; don't guess or try to install one. Default to `pi` if more than one is found and nothing else disambiguates (matches this user's usual setup).
+2. **Smoke-test the default.** Run it with no model flags, so the qwen4 default applies:
 
    ```bash
    "${SKILL_DIR}/scripts/gnhf.py" -s pi
@@ -69,85 +59,36 @@ another open-weight model, whatever) without ever asking it.
    "${SKILL_DIR}/scripts/gnhf.py" -s opencode
    ```
 
-   Whatever the CLI does with zero model flags *is* "currently configured"
-   on this machine — don't second-guess it by reading a config repo first.
-   If this passes, you're done resolving: confirm which model actually
-   served the request via the CLI's own introspection (`pi --list-models`
-   marks the active default; opencode's model can be read back from
-   `opencode.jsonc`/`opencode models` or from the run's own session
-   metadata) so you can report a concrete model name, not just "default."
+   The script prints the exact command it ran (`pi --provider aperture --model qwen4-35b-a3b ...`, or `opencode ... --model aperture/qwen4-35b-a3b`), so you can report a concrete model name.
 
    `gnhf.py -s` exits with one of:
 
    | Exit | Meaning |
    | --- | --- |
    | 0 | `PASS:` — this candidate works |
-   | 1 | `FAIL:` — genuinely broken (missing binary, wrong reply, unreachable) |
+   | 1 | `FAIL:` — genuinely broken (missing binary, wrong reply, unreachable, model not served) |
    | 3 | `RATE_LIMITED:` — 429s past the retry ceiling; **not** a model failure, see below |
 
-   Exit 3 means the script already retried with backoff and the gateway is
-   still saturated — it is **not** a signal to fall through to step 3 or
-   step 4. Both current Aperture model IDs route through the same llama-swap
-   box, so switching models cannot relieve contention. Treat a persistent
-   exit 3 the same as step 5's bail condition (wait it out or bail), never as
-   a reason to descend the rest of this ladder.
-3. **Only if step 2 exits 1** (non-zero exit, timeout, or wrong reply — read
-   the smoke-test's own tail-of-output diagnosis first, this step is not
-   for "it was slow", and not for exit 3): inspect the config repos below,
-   each existence-gated
-   — a missing path is routine, not an error, just "skip this signal, fall
-   through to the next one." These are this user's personal setup, not a
-   guaranteed environment; none may exist on a collaborator's machine or a
-   fresh install, and if none do, that itself is the bail condition (step
-   5).
-   - If `~/git/pi_config` exists (`test -d ~/git/pi_config`): read `.env`
-     (or `~/.pi/agent/.env` if already rendered) for `PI_DEFAULT_PROVIDER` /
-     `PI_DEFAULT_MODEL`, falling back to the "Active default is set per
-     machine via..." line in `AGENTS.md` if `.env` alone doesn't explain
-     the setup (e.g. multi-machine defaults).
-   - If `~/git/opencode_config` exists: read `opencode.jsonc.tpl`'s `model`
-     / `agent.build.model` field for opencode's current default.
-   - If `~/git/tailscale_config` exists: check `aperture.hujson` (or
-     whatever gateway config is live) for which model IDs a shared
-     remote/self-hosted backend actually serves right now — a model
-     referenced elsewhere may have been rotated out, which is itself a
-     likely explanation for why step 2 failed.
-4. **Retry the smoke test** with whatever explicit provider/model step 3
-   turned up. The expected default on both CLIs is `switchyard` +
-   `local/coding`, the Stage router that picks Tiel or Strata, reached
-   through Aperture at `http://ai/v1`. Strata is also routable directly as
-   `strata-flash-next`. A default that names a model Aperture no longer
-   serves (for example a stale `PI_DEFAULT_MODEL` in `pi_config/.env`) makes
-   the CLI fall back silently, so check it against `curl http://ai/v1/models`.
+   Exit 3 means the script already retried with backoff and the gateway is still saturated. It is **not** a reason to try another model: models behind one gateway can share a backend, so switching may not relieve contention. Treat a persistent exit 3 as step 4's bail condition (wait it out or bail), never as a reason to descend the rest of this ladder.
+3. **Only if step 2 exits 1** (read the smoke-test's tail-of-output diagnosis first; "it was slow" is not a failure and exit 3 is not this step): ask Aperture which local models it serves now:
 
    ```bash
-   "${SKILL_DIR}/scripts/gnhf.py" -s pi -P switchyard -m "local/coding"
-   "${SKILL_DIR}/scripts/gnhf.py" -s opencode -m "switchyard/local/coding"
+   "${SKILL_DIR}/scripts/gnhf.py" -L
    ```
 
-   If this passes, resolve to this explicit value for the real run. If it
-   fails, retry against `strata-flash-next` (`-P aperture` for pi,
-   `aperture/strata-flash-next` for opencode) before falling through to
-   step 5. opencode v2 has no `--path` flag: `gnhf.py` sets the child's cwd
-   and `PWD` instead. If pi exits on an extension load error, `pi -ne`
-   (no extensions) isolates it from the model.
-5. **Only if step 4 also fails, or step 3 found no config repos at all**:
-   bail out cleanly. Report the specific blocker (which command failed, what
-   it printed) rather than launching the real task on a guess.
+   Local models come first and are the only ones listed by default. A model is local when its provider name carries a host marker (`Qwen4-35B-A3B-FP8 @ mf (vLLM)`, `oMLX @ mini-nw`). Aperture also passes through to hosted vendors (Anthropic, OpenAI, Alibaba and others, hundreds of models); `gnhf.py` hides them behind `--include-passthrough` on purpose, because they cost money and send repo content to a third party. **Present the local options to the user** and let them choose: say that the default failed and why, list the local candidates with their hosts, and recommend one. Do not pick a replacement yourself, and do not offer a hosted model unless the user asks for one. `-f REGEX` narrows the list. Then smoke-test the choice explicitly:
 
-Always say which agent+model you resolved and from where ("CLI default, no
-override needed" vs. a specific config-repo file), so a stale assumption is
-easy to catch.
+   ```bash
+   "${SKILL_DIR}/scripts/gnhf.py" -s pi -P aperture -m "<chosen-id>"
+   "${SKILL_DIR}/scripts/gnhf.py" -s opencode -P aperture -m "<chosen-id>"
+   ```
 
-Each smoke-test invocation sends one prompt, waits up to `--timeout` seconds
-(default 300 — observed cold-start latency on a fresh backend has run into
-minutes; don't treat a slow first response as a functional failure), and
-checks for the expected reply, retrying transient 429s on its own backoff
-before giving up. Exit 0 with `PASS: ...` means that candidate works. Exit 1
-means don't use that candidate — read the tail of output it prints to
-understand why (agent not installed, backend unreachable, wrong model id)
-before moving to the next step. Exit 3 (`RATE_LIMITED:`) is its own case,
-handled above — don't treat it as "don't use that candidate."
+   If `-L` prints `FAIL: cannot list models`, the gateway is unreachable: go to step 4. If it prints `no local models found`, tell the user and ask whether a hosted model is acceptable (then re-run with `--include-passthrough`). If the agent CLI exits on an extension load error, `pi -ne` (no extensions) isolates it from the model. opencode v2 has no `--path` flag: `gnhf.py` sets the child's cwd and `PWD` instead.
+4. **If the user's choice also fails, or the endpoint is unreachable**: bail out cleanly. Report the specific blocker (which command failed, what it printed) rather than launching the real task on a guess.
+
+Always say which agent+model you resolved and from where ("script default" vs. "user chose it after the default failed"), so a stale assumption is easy to catch.
+
+Each smoke-test invocation sends one prompt, waits up to `--timeout` seconds (default 300 — observed cold-start latency on a fresh backend has run into minutes; don't treat a slow first response as a functional failure), and checks for the expected reply, retrying transient 429s on its own backoff before giving up. Exit 0 with `PASS: ...` means that candidate works. Exit 1 means don't use that candidate: read the tail of output it prints to understand why (agent not installed, backend unreachable, wrong model id) before moving to the next step. Exit 3 (`RATE_LIMITED:`) is its own case, handled above.
 
 ## 2. Pick a task that's actually a good candidate for this
 
@@ -280,7 +221,7 @@ permission error, and that's routine, not a blocker. Treat any failure
 available" and keep backing off on the schedule already in progress. When
 the signal *is* available: another login mid-session means keep backing
 off; nothing in flight pointing at the backend itself is when step 1's
-rung 3/4 fallback (config-repo inspection, alternate model) is actually the
+model-listing fallback (step 1.3: list what is served and ask the user) is actually the
 right move instead.
 
 A turn/iteration bound (`max-turns`) only applies when the agent is

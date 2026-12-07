@@ -14,11 +14,15 @@
 """
 Usage:
     gnhf.py -s <pi|opencode> [smoke-test options]
+    gnhf.py -L [--aperture-url URL] [--filter REGEX] [--include-passthrough]
     gnhf.py -l [launch options] -- <agent command...>
 
 Args:
-    -s, --smoke-test AGENT   verify AGENT can reach its currently configured
-                             model and produce a real response
+    -s, --smoke-test AGENT   verify AGENT can reach its model (default
+                             aperture/qwen4-35b-a3b) and produce a real response
+    -L, --list-models        list the local (self-hosted) models the aperture endpoint
+                             serves now, to present as options when the default
+                             fails; hosted vendor passthroughs need --include-passthrough
     -l, --launch             run AGENT COMMAND detached, bounded by --ttl,
                              with a probe window and 429 backoff/retry
 
@@ -40,6 +44,7 @@ Note:
 
 import argparse
 import contextlib
+import json
 import os
 import random
 import re
@@ -48,6 +53,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime, timedelta
 from decouple import Config, RepositoryEmpty, RepositoryEnv
 from pathlib import Path
@@ -59,6 +65,10 @@ EXIT_RATE_LIMITED = 3
 EXIT_EARLY_EXIT = 4
 
 SMOKE_TEST_PROMPT = "Reply with exactly this one word and nothing else: PONG"
+
+# Used when neither a flag, the environment nor .env names a model; set GNHF_MODEL= (empty) to use the CLI's own default.
+DEFAULT_PROVIDER = "aperture"
+DEFAULT_MODEL = "qwen4-35b-a3b"
 
 RATE_LIMIT_PATTERNS = [
     re.compile(r'"code"\s*:\s*"concurrency_limit"'),
@@ -91,8 +101,9 @@ MAX_429_DEFAULT = config("GNHF_MAX_429", default=6, cast=int)
 TOTAL_BACKOFF_CAP_DEFAULT = config("GNHF_TOTAL_BACKOFF_CAP", default=2700, cast=float)
 TIMEOUT_DEFAULT = config("GNHF_TIMEOUT", default=300, cast=int)
 MAX_RETRIES_DEFAULT = config("GNHF_MAX_RETRIES", default=2, cast=int)
-PROVIDER_DEFAULT = config("GNHF_PROVIDER", default=None)
-MODEL_DEFAULT = config("GNHF_MODEL", default=None)
+PROVIDER_DEFAULT = config("GNHF_PROVIDER", default=DEFAULT_PROVIDER)
+MODEL_DEFAULT = config("GNHF_MODEL", default=DEFAULT_MODEL)
+APERTURE_URL_DEFAULT = config("GNHF_APERTURE_URL", default="http://ai/v1")
 
 PROBE_POLL_INTERVAL = 0.05
 
@@ -129,11 +140,17 @@ def parse_args(argv):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("-s", "--smoke-test", metavar="AGENT", choices=["pi", "opencode"])
     mode.add_argument("-l", "--launch", action="store_true")
+    mode.add_argument("-L", "--list-models", action="store_true")
 
     # smoke-test options
     parser.add_argument("-P", "--provider", default=PROVIDER_DEFAULT)
     parser.add_argument("-m", "--model", default=MODEL_DEFAULT)
     parser.add_argument("-d", "--path", default=None)
+    parser.add_argument("-u", "--aperture-url", default=APERTURE_URL_DEFAULT)
+    parser.add_argument("-f", "--filter", default=None, help="regex to narrow --list-models output (case-insensitive)")
+    parser.add_argument(
+        "--include-passthrough", action="store_true", help="also list hosted vendor models (Anthropic, OpenAI, ...)"
+    )
     parser.add_argument("-t", "--timeout", type=int, default=TIMEOUT_DEFAULT)
     parser.add_argument("-r", "--max-retries", type=int, default=MAX_RETRIES_DEFAULT)
 
@@ -159,6 +176,58 @@ def parse_args(argv):
     return args
 
 
+def qualify_model(provider, model):
+    """opencode names a model provider/model; pi takes the provider as a separate flag."""
+    if not model or not provider or "/" in model:
+        return model
+    return f"{provider}/{model}"
+
+
+def fetch_models(base_url, timeout_s=10):
+    with urllib.request.urlopen(f"{base_url.rstrip('/')}/models", timeout=timeout_s) as response:
+        return json.load(response)["data"]
+
+
+def list_models(base_url, timeout_s=10):
+    return [entry["id"] for entry in fetch_models(base_url, timeout_s)]
+
+
+def provider_name(entry):
+    return ((entry.get("metadata") or {}).get("provider") or {}).get("name") or ""
+
+
+def is_local(entry):
+    """Self-hosted models carry a host marker in the provider name ('... @ mf (vLLM)'); vendor passthroughs do not."""
+    return " @ " in provider_name(entry)
+
+
+def run_list_models(base_url, timeout_s=10, pattern=None, include_passthrough=False):
+    try:
+        entries = fetch_models(base_url, timeout_s)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"FAIL: cannot list models at {base_url}: {exc}")
+        return EXIT_FAIL
+    total = len(entries)
+    local = [entry for entry in entries if is_local(entry)]
+    passthrough = [entry for entry in entries if not is_local(entry)]
+    if pattern:
+        matches = lambda entry: re.search(pattern, entry["id"], re.IGNORECASE)  # noqa: E731
+        local = [entry for entry in local if matches(entry)]
+        passthrough = [entry for entry in passthrough if matches(entry)]
+    print(f"SERVED: {len(local)} local of {total} models at {base_url}")
+    if local:
+        for entry in local:
+            print(f"  {entry['id']}  ({provider_name(entry)})")
+    else:
+        print("  no local models found")
+    if include_passthrough:
+        for entry in passthrough:
+            print(f"  {entry['id']}  ({provider_name(entry) or 'hosted passthrough'}, hosted)")
+    elif passthrough:
+        print(f"  ({len(passthrough)} hosted passthrough models hidden; --include-passthrough shows them)")
+    return EXIT_OK
+
+
 def build_smoke_cmd(agent, provider, model):
     if agent == "pi":
         if not shutil.which("pi"):
@@ -175,7 +244,7 @@ def build_smoke_cmd(agent, provider, model):
             return None, "FAIL: opencode is not on PATH"
         cmd = ["opencode", "run", SMOKE_TEST_PROMPT]
         if model:
-            cmd += ["--model", model]
+            cmd += ["--model", qualify_model(provider, model)]
         return cmd, None
     return None, f"Unknown agent: {agent} (expected 'pi' or 'opencode')"
 
@@ -320,6 +389,9 @@ def run_launch(cwd, log_path, ttl, probe, base_backoff, max_backoff, max_429, to
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.list_models:
+        return run_list_models(args.aperture_url, pattern=args.filter, include_passthrough=args.include_passthrough)
 
     if args.launch:
         return run_launch(
