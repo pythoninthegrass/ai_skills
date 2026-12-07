@@ -1,0 +1,21 @@
+{
+  "$schema": "https://skills.sh/schemas/skills.sh.schema.json",
+  "notGrouped": "bottom",
+  "groupings": [
+    {
+      "title": "Coding Agents",
+      "description": "Skills for running bounded overnight coding tasks and coordinating multiple agents in dedicated worktrees.",
+      "skills": [
+        "gnhf",
+        "orchestrate"
+      ]
+    },
+    {
+      "title": "Desktop Automation",
+      "description": "Skills for running macOS desktop automation in an isolated virtual machine.",
+      "skills": [
+        "macos-sandbox"
+      ]
+    }
+  ]
+}
