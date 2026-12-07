@@ -11,6 +11,7 @@ directory under `skills/`.
 | ------ | ----------- |
 | [gnhf](skills/gnhf/SKILL.md) | Launch a bounded, low-supervision overnight coding agent run against one well-specced task, in an isolated worktree. |
 | [macos-sandbox](skills/macos-sandbox/SKILL.md) | Spin up the smallest usable macOS VM with Tart and wire osascript-mcp's desktop automation into it over SSH, sandboxed away from the host desktop. |
+| [orchestrate](skills/orchestrate/SKILL.md) | Fan backlog tasks out to parallel worktrees with delegated agents, then monitor, verify, surface decisions, merge and clean up; uses gnhf for each launch. |
 
 ## Install
 
@@ -63,7 +64,7 @@ both auto-load `~/.agents/skills/`, and opencode also auto-loads
 ```bash
 git clone https://github.com/pythoninthegrass/ai_skills.git ~/git/ai_skills
 mkdir -p ~/.agents/skills ~/.claude/skills
-for skill in gnhf macos-sandbox; do
+for skill in gnhf macos-sandbox orchestrate; do
   ln -s ~/git/ai_skills/skills/$skill ~/.agents/skills/$skill   # pi, opencode
   ln -s ~/git/ai_skills/skills/$skill ~/.claude/skills/$skill   # Claude Code
 done
