@@ -138,7 +138,8 @@ existing driver prompt templates).
 
 Prefer the repo's own prompt conventions if any exist (grep for something
 like a driver/burn prompt template) and adapt it rather than inventing new
-rules from scratch. Otherwise use this minimal skeleton:
+rules from scratch. Keep the local-only finish protocol in every prompt.
+Otherwise use this minimal skeleton:
 
 ```text
 You are working alone in this repository checkout, a dedicated git
@@ -165,9 +166,9 @@ print a line starting `MANUAL_RUN: BAILED —` describing it, and end your
 turn.
 
 FINISH PROTOCOL: when every Acceptance Criteria item is genuinely
-satisfied, update the task's status/notes, commit locally on this branch
-(no push, no PR — a human reviews the worktree directly), then print a
-line starting `MANUAL_RUN: DONE —` summarizing what landed.
+satisfied, update the task's status/notes, commit locally on this branch,
+then print a line starting `MANUAL_RUN: DONE —` summarizing the local commit.
+Do not push, open a PR, merge, or modify another checkout.
 
 Your diff should touch only what this task's Acceptance Criteria describe.
 
@@ -276,11 +277,7 @@ Report the blocker and the worktree + log paths for manual review.
 `RATE_LIMITED` and `EARLY_EXIT` are distinct from `BAILED` — they mean the
 task never got a turn at all, not that the agent tried and gave up.
 
-On `MANUAL_RUN: DONE —`: the launched agent commits locally only (per its
-own FINISH PROTOCOL, step 4 above) and never pushes or opens a PR itself —
-that's deliberate, so nothing goes further before a review step happens.
-That review step is yours, not optional, and not the same as trusting the
-run's own self-report:
+On `MANUAL_RUN: DONE —`, review the local result before reporting it:
 
 1. `git diff --stat <base>..<head>` — confirm the diff touches only what
    the task's Acceptance Criteria describe (task file, the specific
@@ -290,20 +287,10 @@ run's own self-report:
    was accidentally staged.
 2. Check the task file's Acceptance Criteria are actually checked `[x]`,
    not just claimed done in prose.
-3. Once the diff passes review, push the branch and open a PR (`gh pr
-   create`, following whatever title/body convention recent merged PRs in
-   this repo already use) — then **merge it by default** (`gh pr merge
-   --squash`, matching this repo's established merge style) rather than
-   leaving it open for a separate human pass. Fast-forward the local
-   `main` checkout (`git fetch && git merge --ff-only origin/main`) so the
-   next task's worktree branches off a `main` that includes it.
 
-Only skip the push/merge and escalate instead if review turns up a real
-problem (scope violation, an unchecked AC, fabricated evidence) — report
-that plainly rather than merging over it. Always report back:
-DONE/BAILED/RATE_LIMITED/EARLY_EXIT/TTL-expired/killed-for-thrashing, what
-actually landed (from `git log`/`git diff`, not from the run's own
-self-report), and the PR/merge outcome.
+After review, finish locally. Leave the branch and worktree intact for the user. The launch request authorizes local work only; pushing, opening a PR, merging, or updating the main checkout requires separate, explicit authorization from the user as a follow-up.
+
+Report the outcome, the worktree and log paths, and any local commit verified with `git log` or `git diff`. If review finds a scope violation, unmet acceptance criterion, or fabricated evidence, report it as a review failure even if the worker claimed `DONE`.
 
 ## Bundled scripts
 

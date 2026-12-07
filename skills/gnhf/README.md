@@ -71,10 +71,6 @@ resolution, no turn limit.
 
 ## What happens after
 
-The skill reports back one of: `DONE` (reviewed, pushed, and merged),
-`BAILED` (blocked, nothing pushed), `RATE_LIMITED` or `EARLY_EXIT` (the task
-never got a turn — a launch that died on gateway contention or a real
-dispatch failure, not an outcome of the task itself), TTL-expired, or killed
-for thrashing — along with the worktree and log paths for manual review. See
-[SKILL.md](SKILL.md) steps 5-7 for the launch, monitoring, and finish
-protocol.
+Runs finish locally. The skill reports `DONE` after reviewing the local commit, `BAILED` when blocked, `RATE_LIMITED` or `EARLY_EXIT` when dispatch fails, or that the run expired or was killed for thrashing. The report includes the worktree and log paths and any review failures.
+
+The branch and worktree stay available for review. Pushing, opening a PR, merging, or updating the main checkout requires separate, explicit authorization. See [SKILL.md](SKILL.md) steps 5-7 for the launch, monitoring, and finish protocol.
