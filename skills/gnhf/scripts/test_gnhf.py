@@ -350,6 +350,122 @@ def test_with_model_flags_matches_the_binary_by_basename():
     assert gnhf.with_model_flags(cmd, "aperture", "m")[1:5] == ["--provider", "aperture", "--model", "m"]
 
 
+# --- loop detector ---
+
+
+def write_session(root, cwd, name, commands, mtime=None):
+    directory = gnhf.pi_session_dir(Path(cwd), root)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    lines = [
+        json.dumps(
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "toolCall", "name": "bash", "arguments": {"command": command}}],
+                },
+            }
+        )
+        for command in commands
+    ]
+    path.write_text("\n".join(lines) + "\n")
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def test_normalize_command_collapses_digits():
+    assert gnhf.normalize_command("grep -n foo file.c:12") == gnhf.normalize_command("grep -n foo file.c:99")
+
+
+def test_top_repeat_counts_the_most_repeated_normalized_command():
+    assert gnhf.top_repeat(["ls 1", "ls 2", "pwd"]) == ("ls N", 2)
+    assert gnhf.top_repeat([]) == ("", 0)
+
+
+def test_pi_session_dir_encodes_the_cwd():
+    root = Path("/sessions")
+    assert gnhf.pi_session_dir(Path("/Users/a/b"), root) == root / "--Users-a-b--"
+
+
+def test_session_commands_reads_assistant_bash_calls(tmp_path):
+    path = write_session(tmp_path, "/w", "a.jsonl", ["ls", "pwd"])
+    assert gnhf.session_commands(path) == ["ls", "pwd"]
+
+
+def test_find_loop_below_threshold_is_none(tmp_path):
+    write_session(tmp_path, "/w", "a.jsonl", ["grep x"] * 4)
+    assert gnhf.find_loop("/w", since=0, max_repeat=5, sessions_root=tmp_path) is None
+
+
+def test_find_loop_at_threshold_returns_command_and_count(tmp_path):
+    write_session(tmp_path, "/w", "a.jsonl", ["grep x"] * 5 + ["pwd"])
+    assert gnhf.find_loop("/w", since=0, max_repeat=5, sessions_root=tmp_path) == ("grep x", 5)
+
+
+def test_find_loop_ignores_sessions_older_than_since(tmp_path):
+    write_session(tmp_path, "/w", "old.jsonl", ["grep x"] * 9, mtime=1000)
+    assert gnhf.find_loop("/w", since=2000, max_repeat=5, sessions_root=tmp_path) is None
+
+
+def test_find_loop_without_sessions_is_none(tmp_path):
+    assert gnhf.find_loop("/w", since=0, max_repeat=5, sessions_root=tmp_path) is None
+
+
+def test_run_watch_kills_the_group_of_a_looping_agent(tmp_path, kill_on_teardown):
+    proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    kill_on_teardown.append(proc.pid)
+    write_session(tmp_path, "/w", "a.jsonl", ["grep x"] * 6)
+    log_path = tmp_path / "run.log"
+    rc = gnhf.run_watch(proc.pid, "/w", 0, 5, 0.05, log_path, sessions_root=tmp_path)
+    assert rc == gnhf.EXIT_LOOP_KILLED
+    assert proc.wait(timeout=5) != 0
+    assert "LOOP_KILLED:" in log_path.read_text()
+
+
+def test_run_watch_returns_ok_when_the_process_is_already_gone(tmp_path):
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    rc = gnhf.run_watch(proc.pid, "/w", 0, 5, 0.05, tmp_path / "run.log", sessions_root=tmp_path)
+    assert rc == gnhf.EXIT_OK
+
+
+def test_watch_command_runs_the_watch_mode_with_the_loop_options():
+    cmd = gnhf.watch_command(42, "/w", "/l.log", 1.5, 30, 10)
+    assert cmd[1:3] == [str(GNHF_PATH), "-W"] and cmd[3] == "42"
+    for flag, value in [("-C", "/w"), ("-o", "/l.log"), ("--since", "1.5"), ("--max-repeat", "30"), ("--watch-interval", "10")]:
+        assert cmd[cmd.index(flag) + 1] == value
+
+
+def test_watch_mode_is_selectable():
+    args = gnhf.parse_args(["-W", "7", "-C", "/w", "-o", "/l.log"])
+    assert args.watch == 7 and args.max_repeat == gnhf.MAX_REPEAT_DEFAULT
+
+
+def test_watch_mode_requires_cwd_and_log():
+    with pytest.raises(SystemExit):
+        gnhf.parse_args(["-W", "7"])
+
+
+def test_launch_starts_a_watcher_for_pi(tmp_path, monkeypatch, kill_on_teardown):
+    prepend_path(monkeypatch, make_fake_bin(tmp_path, "pi", "import time; time.sleep(10)"))
+    calls = []
+    monkeypatch.setattr(gnhf, "spawn_watcher", lambda *a, **k: calls.append(a))
+    rc = gnhf.run_launch(
+        cwd=str(tmp_path), log_path=str(tmp_path / "run.log"), ttl=30, command=["pi", "-p", "x"], max_repeat=30, **LAUNCH_TUNING
+    )
+    assert rc == gnhf.EXIT_OK and len(calls) == 1
+
+
+def test_launch_without_max_repeat_starts_no_watcher(tmp_path, monkeypatch):
+    prepend_path(monkeypatch, make_fake_bin(tmp_path, "pi", "import time; time.sleep(10)"))
+    calls = []
+    monkeypatch.setattr(gnhf, "spawn_watcher", lambda *a, **k: calls.append(a))
+    gnhf.run_launch(cwd=str(tmp_path), log_path=str(tmp_path / "run.log"), ttl=30, command=["pi", "-p", "x"], **LAUNCH_TUNING)
+    assert calls == []
+
+
 # --- mode selection ---
 
 

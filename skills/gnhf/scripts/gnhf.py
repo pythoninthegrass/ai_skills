@@ -16,6 +16,7 @@ Usage:
     gnhf.py -s <pi|opencode> [smoke-test options]
     gnhf.py -L [--aperture-url URL] [--filter REGEX] [--include-passthrough]
     gnhf.py -l [launch options] -- <agent command...>
+    gnhf.py -W <pid> -C <cwd> -o <log> [--max-repeat N] [--watch-interval S]
 
 Args:
     -s, --smoke-test AGENT   verify AGENT can reach its model (default
@@ -24,7 +25,10 @@ Args:
                              serves now, to present as options when the default
                              fails; hosted vendor passthroughs need --include-passthrough
     -l, --launch             run AGENT COMMAND detached, bounded by --ttl,
-                             with a probe window and 429 backoff/retry
+                             with a probe window and 429 backoff/retry; a pi launch
+                             also starts a watcher (see -W) unless --max-repeat is 0
+    -W, --watch PID          kill PID's process group when its pi session repeats one
+                             command --max-repeat times (default 30; 0 disables)
 
 Note:
     Exit codes are shared across both modes:
@@ -33,6 +37,7 @@ Note:
       2  usage error
       3  RATE_LIMITED   -- 429s persisted past the retry ceiling
       4  EARLY_EXIT     -- died inside the probe window, not a 429
+      5  LOOP_KILLED    -- watcher stopped an agent repeating one command
 
     Codes 3 and 4 both mean the task never got a turn. Neither is ever a task
     verdict (BAILED/DONE) -- see SKILL.md step 5.
@@ -43,6 +48,7 @@ Note:
 """
 
 import argparse
+import collections
 import contextlib
 import json
 import os
@@ -63,6 +69,7 @@ EXIT_FAIL = 1
 EXIT_USAGE = 2
 EXIT_RATE_LIMITED = 3
 EXIT_EARLY_EXIT = 4
+EXIT_LOOP_KILLED = 5
 
 SMOKE_TEST_PROMPT = "Reply with exactly this one word and nothing else: PONG"
 
@@ -99,6 +106,8 @@ BASE_BACKOFF_DEFAULT = config("GNHF_BASE_BACKOFF", default=75, cast=float)
 MAX_BACKOFF_DEFAULT = config("GNHF_MAX_BACKOFF", default=900, cast=float)
 MAX_429_DEFAULT = config("GNHF_MAX_429", default=6, cast=int)
 TOTAL_BACKOFF_CAP_DEFAULT = config("GNHF_TOTAL_BACKOFF_CAP", default=2700, cast=float)
+MAX_REPEAT_DEFAULT = config("GNHF_MAX_REPEAT", default=30, cast=int)
+WATCH_INTERVAL_DEFAULT = config("GNHF_WATCH_INTERVAL", default=30, cast=float)
 TIMEOUT_DEFAULT = config("GNHF_TIMEOUT", default=300, cast=int)
 MAX_RETRIES_DEFAULT = config("GNHF_MAX_RETRIES", default=2, cast=int)
 PROVIDER_DEFAULT = config("GNHF_PROVIDER", default=DEFAULT_PROVIDER)
@@ -141,6 +150,7 @@ def parse_args(argv):
     mode.add_argument("-s", "--smoke-test", metavar="AGENT", choices=["pi", "opencode"])
     mode.add_argument("-l", "--launch", action="store_true")
     mode.add_argument("-L", "--list-models", action="store_true")
+    mode.add_argument("-W", "--watch", type=int, metavar="PID")
 
     # smoke-test options
     parser.add_argument("-P", "--provider", default=PROVIDER_DEFAULT)
@@ -163,6 +173,11 @@ def parse_args(argv):
     parser.add_argument("-B", "--max-backoff", type=float, default=MAX_BACKOFF_DEFAULT)
     parser.add_argument("-n", "--max-429", type=int, default=MAX_429_DEFAULT)
     parser.add_argument("-c", "--total-backoff-cap", type=float, default=TOTAL_BACKOFF_CAP_DEFAULT)
+    parser.add_argument("--max-repeat", type=int, default=MAX_REPEAT_DEFAULT)
+
+    # watch options
+    parser.add_argument("--since", type=float, default=0.0)
+    parser.add_argument("--watch-interval", type=float, default=WATCH_INTERVAL_DEFAULT)
 
     args = parser.parse_args(main_argv)
     args.launch_cmd = launch_cmd
@@ -172,6 +187,9 @@ def parse_args(argv):
             parser.error("--launch requires a command after --")
         if not args.cwd or not args.log:
             parser.error("--launch requires --cwd and --log")
+
+    if args.watch is not None and (not args.cwd or not args.log):
+        parser.error("--watch requires --cwd and --log")
 
     return args
 
@@ -340,12 +358,129 @@ def _kill_process_group(proc):
             os.killpg(pgid, signal.SIGKILL)
 
 
-def run_launch(cwd, log_path, ttl, probe, base_backoff, max_backoff, max_429, total_backoff_cap, command):
+def normalize_command(command):
+    """Collapse digits so commands that differ only by a number count as the same command."""
+    return re.sub(r"\d+", "N", command).strip()
+
+
+def top_repeat(commands):
+    """Return the most repeated normalized command and its count, or ("", 0) for none."""
+    counts = collections.Counter(normalize_command(c) for c in commands)
+    return counts.most_common(1)[0] if counts else ("", 0)
+
+
+def pi_session_dir(cwd, sessions_root=None):
+    """Return the directory where pi keeps sessions started from cwd."""
+    root = Path(sessions_root) if sessions_root is not None else Path.home() / ".pi" / "agent" / "sessions"
+    return root / ("--" + str(cwd).strip("/").replace("/", "-") + "--")
+
+
+def session_commands(jsonl):
+    """Return the bash commands an assistant issued in a pi session file."""
+    commands = []
+    for line in Path(jsonl).read_text(errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        message = entry.get("message") or {}
+        if entry.get("type") != "message" or message.get("role") != "assistant":
+            continue
+        for block in message.get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "toolCall":
+                command = (block.get("arguments") or {}).get("command")
+                if command:
+                    commands.append(command)
+    return commands
+
+
+def find_loop(cwd, since, max_repeat, sessions_root=None):
+    """Return (command, count) when the newest session since `since` repeated one command max_repeat times, else None."""
+    sessions = [p for p in pi_session_dir(cwd, sessions_root).glob("*.jsonl") if p.stat().st_mtime >= since]
+    if not sessions:
+        return None
+    command, count = top_repeat(session_commands(max(sessions, key=lambda p: p.stat().st_mtime)))
+    return (command, count) if count >= max_repeat else None
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def run_watch(pid, cwd, since, max_repeat, interval, log_path, sessions_root=None):
+    """Kill the agent's process group when its session repeats one command max_repeat times; exit quietly once it ends."""
+    while _pid_alive(pid):
+        loop = find_loop(cwd, since, max_repeat, sessions_root)
+        if loop:
+            command, count = loop
+            message = f"LOOP_KILLED: pid={pid} repeated x{count}: {command[:80]!r}"
+            with open(log_path, "a") as logf:
+                logf.write(f"\n{message}\n")
+            print(message, file=sys.stderr)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                pgid = os.getpgid(pid)
+                os.killpg(pgid, signal.SIGTERM)
+                time.sleep(2)
+                os.killpg(pgid, signal.SIGKILL)
+            return EXIT_LOOP_KILLED
+        time.sleep(interval)
+    return EXIT_OK
+
+
+def watch_command(pid, cwd, log_path, since, max_repeat, interval):
+    return [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "-W",
+        str(pid),
+        "-C",
+        str(cwd),
+        "-o",
+        str(log_path),
+        "--since",
+        str(since),
+        "--max-repeat",
+        str(max_repeat),
+        "--watch-interval",
+        str(interval),
+    ]
+
+
+def spawn_watcher(pid, cwd, log_path, since, max_repeat, interval):
+    subprocess.Popen(
+        watch_command(pid, cwd, log_path, since, max_repeat, interval),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def run_launch(
+    cwd,
+    log_path,
+    ttl,
+    probe,
+    base_backoff,
+    max_backoff,
+    max_429,
+    total_backoff_cap,
+    command,
+    max_repeat=0,
+    watch_interval=WATCH_INTERVAL_DEFAULT,
+):
     log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     attempt = 0
     total_backoff = 0.0
+    started = time.time()
 
     with open(log_path, "a") as logf:
         while True:
@@ -401,6 +536,8 @@ def run_launch(cwd, log_path, ttl, probe, base_backoff, max_backoff, max_429, to
                 )
                 return EXIT_EARLY_EXIT
 
+            if max_repeat > 0 and Path(command[0]).name == "pi":
+                spawn_watcher(proc.pid, cwd, log_path, started, max_repeat, watch_interval)
             ttl_expires = (datetime.now() + timedelta(seconds=max(ttl - probe, 0))).isoformat()
             print(f"LAUNCHED: pid={proc.pid} attempt={attempt} ttl_expires={ttl_expires}")
             return EXIT_OK
@@ -411,6 +548,9 @@ def main(argv=None):
 
     if args.list_models:
         return run_list_models(args.aperture_url, pattern=args.filter, include_passthrough=args.include_passthrough)
+
+    if args.watch is not None:
+        return run_watch(args.watch, args.cwd, args.since, args.max_repeat, args.watch_interval, args.log)
 
     if args.launch:
         return run_launch(
@@ -423,6 +563,8 @@ def main(argv=None):
             max_429=args.max_429,
             total_backoff_cap=args.total_backoff_cap,
             command=with_model_flags(args.launch_cmd, args.provider, args.model),
+            max_repeat=args.max_repeat,
+            watch_interval=args.watch_interval,
         )
 
     return run_smoke_test(

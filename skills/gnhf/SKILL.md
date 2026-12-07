@@ -227,6 +227,8 @@ off; nothing in flight pointing at the backend itself is when step 1's
 model-listing fallback (step 1.3: list what is served and ask the user) is actually the
 right move instead.
 
+A `pi` launch also starts a detached watcher (`gnhf.py -W`) that reads the agent's session log every 30s and kills the process group when one command repeats 30 times (`--max-repeat`, `GNHF_MAX_REPEAT`; 0 disables). It appends `LOOP_KILLED: ...` to the run log; treat that like a thrashing kill in step 7, not as `BAILED`. A legitimate command that you expect to run more than 30 times needs a higher `--max-repeat`.
+
 A turn/iteration bound (`max-turns`) only applies when the agent is
 literally invoked once per turn with session continuation (e.g. opencode's
 `--continue <session-id>` pattern, or repeated `pi -p --session-id`
@@ -306,6 +308,9 @@ two modes:
 - `-l`/`--launch -- <agent command...>` — launches the real task run
   (see step 5), bounded by `timeout` at the given TTL, with a probe window
   and exponential backoff/retry on 429 concurrency-limit contention.
+
+- `-W`/`--watch PID` — the loop watcher that `-l` starts for `pi` runs
+  (see step 5); run it by hand only to attach a watcher to an existing run.
 
 Every tunable (TTL, probe window, backoff base/cap, retry ceilings) resolves
 through `python-decouple`: CLI flag > process env > `skills/gnhf/.env` >
