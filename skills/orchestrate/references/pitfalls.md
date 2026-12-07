@@ -15,6 +15,7 @@ Each entry is a trap seen in a real orchestrated run: the symptom, then the fix.
 - Print-mode agents write nothing until they finish. Watch the session log instead (pi: `~/.pi/agent/sessions/--<cwd with dashes>--/*.jsonl`).
 - The process may be named `pi`, not the full command line, so a grep for its flags finds only the wrapper shell.
 - **Symptom:** hundreds of tool calls, no commits, one command repeated verbatim. **Cause:** a small local model on open-ended research. **Fix:** stop it. Use a time bound (gnhf), a narrow scope and an early deliverable, or do the work directly.
+- **Symptom:** `gnhf.py -l` reports `EARLY_EXIT` and the log shows `502 Bad Gateway`, although the `-s` smoke test passed. **Cause:** older `-l` did not pass the model, so `pi` used its own default model, not the one smoke-tested. **Fix:** `-l` now injects the resolved provider and model; if you pass `-P`/`-m` to `-s`, pass the same to `-l`.
 - A completion notice arrives when you kill a process too. Check what ended.
 - A gateway can be up while one model behind it is down (a 502 from one model ID while another answers). Smoke-test the model you will actually use (gnhf does this); do not name model IDs in notes, read them from the gateway.
 

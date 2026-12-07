@@ -300,6 +300,56 @@ def test_list_models_cannot_combine_with_smoke_test():
         gnhf.parse_args(["--list-models", "-s", "pi"])
 
 
+# --- with_model_flags ---
+
+
+def test_with_model_flags_pi_inserts_provider_and_model_after_the_binary():
+    cmd = ["pi", "-p", "--session-id", "x", "@prompt.md"]
+    assert gnhf.with_model_flags(cmd, "aperture", "qwen4-35b-a3b") == [
+        "pi",
+        "--provider",
+        "aperture",
+        "--model",
+        "qwen4-35b-a3b",
+        "-p",
+        "--session-id",
+        "x",
+        "@prompt.md",
+    ]
+
+
+def test_with_model_flags_opencode_inserts_a_qualified_model_after_run():
+    cmd = ["opencode", "run", "@prompt.md"]
+    assert gnhf.with_model_flags(cmd, "aperture", "qwen4-35b-a3b") == [
+        "opencode",
+        "run",
+        "--model",
+        "aperture/qwen4-35b-a3b",
+        "@prompt.md",
+    ]
+
+
+@pytest.mark.parametrize("flag", ["--model", "-m", "--models", "--model=other"])
+def test_with_model_flags_keeps_an_explicit_model(flag):
+    cmd = ["pi", flag, "other", "-p", "x"]
+    assert gnhf.with_model_flags(cmd, "aperture", "qwen4-35b-a3b") == cmd
+
+
+def test_with_model_flags_empty_model_leaves_the_cli_default():
+    cmd = ["pi", "-p", "x"]
+    assert gnhf.with_model_flags(cmd, "aperture", "") == cmd
+
+
+def test_with_model_flags_ignores_other_commands():
+    cmd = [sys.executable, "script.py"]
+    assert gnhf.with_model_flags(cmd, "aperture", "qwen4-35b-a3b") == cmd
+
+
+def test_with_model_flags_matches_the_binary_by_basename():
+    cmd = ["/usr/local/bin/pi", "-p", "x"]
+    assert gnhf.with_model_flags(cmd, "aperture", "m")[1:5] == ["--provider", "aperture", "--model", "m"]
+
+
 # --- mode selection ---
 
 

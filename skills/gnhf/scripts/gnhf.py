@@ -183,6 +183,25 @@ def qualify_model(provider, model):
     return f"{provider}/{model}"
 
 
+def with_model_flags(command, provider, model):
+    """Add the resolved model to a pi or opencode launch command that names none, so the run never falls back to the CLI's own default."""
+    if not command or not model:
+        return command
+    agent = Path(command[0]).name
+    if agent not in ("pi", "opencode"):
+        return command
+    if any(arg in ("--model", "-m", "--models") or arg.startswith("--model=") for arg in command):
+        return command
+    if agent == "pi":
+        return (
+            [command[0], "--provider", provider, "--model", model, *command[1:]]
+            if provider
+            else [command[0], "--model", model, *command[1:]]
+        )
+    split = 2 if command[1:2] == ["run"] else 1
+    return [*command[:split], "--model", qualify_model(provider, model), *command[split:]]
+
+
 def fetch_models(base_url, timeout_s=10):
     with urllib.request.urlopen(f"{base_url.rstrip('/')}/models", timeout=timeout_s) as response:
         return json.load(response)["data"]
@@ -403,7 +422,7 @@ def main(argv=None):
             max_backoff=args.max_backoff,
             max_429=args.max_429,
             total_backoff_cap=args.total_backoff_cap,
-            command=args.launch_cmd,
+            command=with_model_flags(args.launch_cmd, args.provider, args.model),
         )
 
     return run_smoke_test(

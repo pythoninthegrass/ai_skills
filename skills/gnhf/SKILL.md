@@ -195,6 +195,8 @@ gateway contention doesn't get reported as a task outcome:
 Default `TTL_SECONDS` to 10800 (3h) unless the user gives a different
 budget.
 
+`-l` adds the smoke-tested model (`-P`/`-m`, env or `.env`, same resolution as `-s`) to a `pi` or `opencode` command that names none. Without it the CLI falls back to its own default model, which may be down (a 502 inside the probe window, reported as `EARLY_EXIT`). Pass `-P`/`-m` to `-l` if you smoke-tested a non-default model, or put `--model` in the agent command to override.
+
 `gnhf.py -l` exits with one of:
 
 | Exit | Meaning | What to do |
